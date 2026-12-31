@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import {
   createHash,
   createPrivateKey,
@@ -8,6 +8,8 @@ import {
 } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -461,6 +463,43 @@ test('Function: adminRoutes — PUT /admin/places rewrites one internal id and r
   }
 });
 
+test('Function: replacePlacePhotos — PUT /admin/places/photos stores a photo signed by an admin key', async ({
+  request,
+}) => {
+  const key = keyFor('fremd/photo-admin');
+  const place = { ...fremd, externalId: 'photo-admin', name: 'Admin Photo Shop', nostrPubkey: key };
+  const placeBody = JSON.stringify(place);
+  const created = await request.put('/admin/places', {
+    headers: signedHeaders('PUT', PATH, Buffer.from(placeBody)),
+    data: placeBody,
+  });
+  expect([200, 201]).toContain(created.status());
+  const photoBody = JSON.stringify({
+    origin: place.origin,
+    nostrPubkey: key,
+    photos: [{ contentType: 'image/png', data: base64(simplePng(9, 7)), caption: 'Front' }],
+  });
+  const stored = await request.put('/admin/places/photos', {
+    headers: signedHeaders('PUT', '/admin/places/photos', Buffer.from(photoBody)),
+    data: photoBody,
+  });
+  expect(stored.status()).toBe(200);
+  const answer = (await stored.json()) as {
+    photos: Array<{ url: string; width: number; height: number; caption: string }>;
+    skipped: unknown[];
+  };
+  expect(answer.skipped).toEqual([]);
+  expect(answer.photos).toHaveLength(1);
+  expect(answer.photos[0]).toMatchObject({ width: 9, height: 7, caption: 'Front' });
+  const unsigned = await request.put('/admin/places/photos', { data: photoBody });
+  expect(unsigned.status()).toBe(401);
+  const viaIngest = await request.put('/admin/places/photos', {
+    headers: { Authorization: 'Bearer e2e-ingest' },
+    data: photoBody,
+  });
+  expect(viaIngest.status()).toBe(401);
+});
+
 test('Function: deletePlace — DELETE /admin/places removes the pin', async ({ request }) => {
   const body = JSON.stringify({ origin: fremd.origin, externalId: fremd.externalId });
   const res = await request.delete('/admin/places', {
@@ -606,7 +645,7 @@ test('Function: ocp-admin CLI — a non-Ed25519 key file and a key name starting
   }
 });
 
-test('Function: ocp-admin CLI — list, put, and delete sign like the server', () => {
+test('Function: ocp-admin CLI — list, put, delete, and photos sign like the server', () => {
   const home = mkdtempSync(join(tmpdir(), 'ocp-admin-home-'));
   try {
     const privateKeyPem = process.env['OCP_E2E_ADMIN_PRIVATE_KEY'];
@@ -642,6 +681,35 @@ test('Function: ocp-admin CLI — list, put, and delete sign like the server', (
       );
 
     expect(run('put', placesFile)).toContain('ok cli-1');
+
+    const photosFile = join(home, 'photos.json');
+    writeFileSync(
+      photosFile,
+      JSON.stringify([
+        {
+          origin: 'cli',
+          nostrPubkey: keyFor('cli/cli-1'),
+          photos: [{ contentType: 'image/png', data: base64(simplePng(4, 3)) }],
+        },
+        { origin: 'cli', nostrPubkey: keyFor('cli/none'), photos: [] },
+      ]),
+    );
+    let photosError: unknown;
+    try {
+      run('photos', photosFile);
+    } catch (error) {
+      photosError = error;
+    }
+    expect(
+      typeof photosError === 'object' &&
+        photosError !== null &&
+        'stdout' in photosError &&
+        typeof photosError.stdout === 'string'
+        ? photosError.stdout
+        : '',
+    ).toBe(
+      `ok ${keyFor('cli/cli-1')} 1 stored 0 skipped\nfail ${keyFor('cli/none')} 404 Place not found\n`,
+    );
 
     let staleDeleteError: unknown;
     try {
@@ -692,6 +760,153 @@ test('Function: ocp-admin CLI — list, put, and delete sign like the server', (
     ).toContain('missing cli-1');
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Function: ocp-admin CLI — OCP_ACCESS_TOKEN goes to the API origin only and is never printed', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'ocp-admin-home-'));
+  const token = 'e2e.access-token_value';
+  const seen: Array<{ server: string; token: string | undefined }> = [];
+  let answer: (response: ServerResponse) => void = () => undefined;
+  const listen = async (name: string): Promise<{ server: Server; origin: string }> => {
+    const server = createServer((request, response) => {
+      const header = request.headers['cf-access-token'];
+      seen.push({ server: name, token: Array.isArray(header) ? header.join() : header });
+      if (name === 'other') {
+        response.end('{"places":[]}');
+      } else {
+        answer(response);
+      }
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const address = server.address() as AddressInfo;
+    return { server, origin: `http://127.0.0.1:${String(address.port)}` };
+  };
+  const api = await listen('api');
+  const other = await listen('other');
+  // Not execFileSync: this process has to answer the requests of the CLI.
+  const list = async (
+    accessToken: string | undefined,
+  ): Promise<{ code: number; output: string }> => {
+    const env: Record<string, string | undefined> = { ...process.env, HOME: home };
+    delete env['OCP_ACCESS_TOKEN'];
+    if (accessToken !== undefined) {
+      env['OCP_ACCESS_TOKEN'] = accessToken;
+    }
+    return new Promise((resolve) => {
+      const child = execFile(
+        'node',
+        ['scripts/ocp-admin.mjs', 'list', '--base', api.origin, '--key', 'e2e'],
+        { cwd: REPO_ROOT, env, encoding: 'utf8', timeout: 15_000 },
+        (_error, stdout, stderr) => {
+          resolve({ code: child.exitCode ?? -1, output: `${stdout}${stderr}` });
+        },
+      );
+    });
+  };
+  try {
+    const keyDir = join(home, '.ocp-admin');
+    mkdirSync(keyDir, { mode: 0o700 });
+    writeFileSync(join(keyDir, 'e2e.key'), privateKey().export({ format: 'pem', type: 'pkcs8' }), {
+      mode: 0o600,
+    });
+
+    answer = (response) => response.end('{"places":[]}');
+    expect(await list(token)).toEqual({ code: 0, output: '{"places":[]}\n' });
+    expect(await list(undefined)).toEqual({ code: 0, output: '{"places":[]}\n' });
+    expect(await list('  ')).toEqual({ code: 0, output: '{"places":[]}\n' });
+    expect(seen.splice(0)).toEqual([
+      { server: 'api', token },
+      { server: 'api', token: undefined },
+      { server: 'api', token: undefined },
+    ]);
+
+    answer = (response) => response.end(`{"echo":"${token}"}`);
+    expect(await list(token)).toEqual({ code: 0, output: '{"echo":"[redacted]"}\n' });
+    answer = (response) => {
+      response.statusCode = 403;
+      response.end(`{"error":"no ${token}"}`);
+    };
+    expect(await list(token)).toEqual({ code: 1, output: 'fail 403 no [redacted]\n' });
+    answer = (response) => {
+      response.statusCode = 502;
+      response.end(`bad\n${token}`);
+    };
+    expect(await list(token)).toEqual({ code: 1, output: 'fail 502 bad [redacted]\n' });
+    answer = (response) => response.destroy();
+    expect(await list(token)).toEqual({ code: 1, output: 'request failed\n' });
+    seen.splice(0);
+
+    answer = (response) => {
+      response.statusCode = 302;
+      response.setHeader('Location', `${other.origin}/admin/places`);
+      response.end();
+    };
+    expect(await list(token)).toEqual({ code: 1, output: 'fail 302 error\n' });
+    expect(seen.splice(0)).toEqual([{ server: 'api', token }]);
+    expect(await list(undefined)).toEqual({ code: 0, output: '{"places":[]}\n' });
+    expect(seen.splice(0)).toEqual([
+      { server: 'api', token: undefined },
+      { server: 'other', token: undefined },
+    ]);
+
+    expect(await list(`${token}\nx: y`)).toEqual({
+      code: 1,
+      output: 'OCP_ACCESS_TOKEN is not a valid header value\n',
+    });
+    expect(seen).toEqual([]);
+  } finally {
+    api.server.close();
+    other.server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Function: adminRequestLogLine — the process writes one JSON line per /admin request', async ({
+  request,
+}) => {
+  const port = '3101';
+  const origin = `http://127.0.0.1:${port}`;
+  const child = spawn('bun', ['src/index.ts'], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      PORT: port,
+      PLACE_DB: ':memory:',
+      OCP_PUBLIC_BASE_URL: 'https://api.e2e.test',
+      OCP_ADMIN_PUBLIC_KEYS: '',
+      OCP_ADMIN_HOST: '',
+    },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  let output = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    output += chunk;
+  });
+  try {
+    await expect
+      .poll(async () => {
+        try {
+          return (await request.get(`${origin}/healthz`)).status();
+        } catch {
+          return 0;
+        }
+      })
+      .toBe(200);
+    await request.get(`${origin}/admin/a%22b?token=query-secret`, {
+      headers: { 'CF-Connecting-IP': '203.0.113.7' },
+    });
+    await request.delete(`${origin}/admin/places`, { data: 'body-secret' });
+    const expected = [
+      '{"event":"admin_request","outcome":"refused","status":503,"method":"GET","path":"/admin/a%22b","clientIp":"203.0.113.7"}',
+      '{"event":"admin_request","outcome":"refused","status":503,"method":"DELETE","path":"/admin/places","clientIp":null}',
+      '',
+    ].join('\n');
+    await expect.poll(() => output).toBe(expected);
+  } finally {
+    child.kill();
   }
 });
 

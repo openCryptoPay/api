@@ -2,6 +2,8 @@
 /**
  * Device CLI for /admin. The Ed25519 private key stays in ~/.ocp-admin/<name>.key
  * and is never printed. The signed string matches src/lib/admin/signature.ts.
+ * OCP_ACCESS_TOKEN is an optional Cloudflare Access token. It is sent only to the --base origin
+ * and is never printed.
  */
 import { Buffer } from 'node:buffer';
 import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
@@ -12,7 +14,9 @@ import { join } from 'node:path';
 const KEY_NAME = /^[A-Za-z0-9._@][A-Za-z0-9._@-]{0,63}$/u;
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const ADMIN_PATH = '/admin/places';
+const PHOTOS_PATH = '/admin/places/photos';
 const REVISION = /^[1-9][0-9]{0,15}$/u;
+const ACCESS_TOKEN = /^[\x21-\x7e]+$/u;
 
 function usage() {
   process.stderr.write(`Usage:
@@ -20,10 +24,12 @@ function usage() {
   ocp-admin.mjs list --base <https://host> --key <name>
   ocp-admin.mjs put <file.json> --base <https://host> --key <name>
   ocp-admin.mjs delete <origin> <externalId> --base <https://host> --key <name> [--revision <n>]
+  ocp-admin.mjs photos <file.json> --base <https://host> --key <name>
 
 <name> matches ^[A-Za-z0-9._@][A-Za-z0-9._@-]{0,63}$. The key file is ~/.ocp-admin/<name>.key.
 --revision is an integer from 1 to 9007199254740991, higher than the place's stored revision;
 the place's source decides the next one.
+The environment variable OCP_ACCESS_TOKEN is an optional Cloudflare Access token, sent as cf-access-token.
 Exit 2 when the arguments are wrong.
 `);
 }
@@ -106,6 +112,24 @@ function loadPrivateKey(name) {
   return key;
 }
 
+/** The optional Access token. It comes from the environment, because argv shows in the process list. */
+function accessTokenFromEnv() {
+  const token = (process.env.OCP_ACCESS_TOKEN ?? '').trim();
+  if (token === '') {
+    return undefined;
+  }
+  if (!ACCESS_TOKEN.test(token)) {
+    process.stderr.write('OCP_ACCESS_TOKEN is not a valid header value\n');
+    process.exit(1);
+  }
+  return token;
+}
+
+/** Server text for the terminal. An answer that repeats the Access token is printed without it. */
+function withoutToken(text, accessToken) {
+  return accessToken === undefined ? text : text.replaceAll(accessToken, '[redacted]');
+}
+
 function endpoint(base, key) {
   if (base === undefined || key === undefined || !KEY_NAME.test(key)) {
     failUsage();
@@ -124,7 +148,7 @@ function endpoint(base, key) {
   ) {
     failUsage();
   }
-  return { hostname: url.hostname, origin: url.origin, key };
+  return { hostname: url.hostname, origin: url.origin, key, accessToken: accessTokenFromEnv() };
 }
 
 function requestUrl(origin, pathWithQuery) {
@@ -165,6 +189,11 @@ async function signedFetch(method, where, pathWithQuery, body, privateKey) {
     init.headers['content-type'] = 'application/json';
     init.body = body;
   }
+  if (where.accessToken !== undefined) {
+    init.headers['cf-access-token'] = where.accessToken;
+    // fetch keeps this header when it follows a redirect to another origin, so it follows none.
+    init.redirect = 'manual';
+  }
   return globalThis.fetch(requestUrl(where.origin, pathWithQuery), init);
 }
 
@@ -172,7 +201,7 @@ function oneLine(text) {
   return text.replace(/\s+/gu, ' ').trim();
 }
 
-async function apiError(response) {
+async function apiError(response, accessToken) {
   const text = await response.text();
   try {
     const parsed = JSON.parse(text);
@@ -182,13 +211,13 @@ async function apiError(response) {
       !Array.isArray(parsed) &&
       typeof parsed.error === 'string'
     ) {
-      const message = oneLine(parsed.error);
+      const message = oneLine(withoutToken(parsed.error, accessToken));
       return message === '' ? 'error' : message;
     }
   } catch {
     // The body is not JSON. The collapsed text is the error.
   }
-  const message = oneLine(text);
+  const message = oneLine(withoutToken(text, accessToken));
   return message === '' ? 'error' : message;
 }
 
@@ -255,11 +284,11 @@ async function cmdList(argv) {
     loadPrivateKey(where.key),
   );
   if (!response.ok) {
-    const message = await apiError(response);
+    const message = await apiError(response, where.accessToken);
     process.stderr.write(`fail ${String(response.status)} ${message}\n`);
     process.exit(1);
   }
-  const text = await response.text();
+  const text = withoutToken(await response.text(), where.accessToken);
   process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
 }
 
@@ -310,7 +339,7 @@ async function cmdPut(argv) {
       process.stdout.write(`ok ${externalId}\n`);
       continue;
     }
-    const message = await apiError(response);
+    const message = await apiError(response, where.accessToken);
     process.stdout.write(`fail ${externalId} ${String(response.status)} ${message}\n`);
     failed = true;
   }
@@ -340,7 +369,7 @@ async function cmdDelete(argv) {
     process.exit(1);
   }
   if (!response.ok) {
-    const message = await apiError(response);
+    const message = await apiError(response, where.accessToken);
     process.stdout.write(`fail ${externalId} ${String(response.status)} ${message}\n`);
     process.exit(1);
   }
@@ -363,6 +392,92 @@ async function cmdDelete(argv) {
   process.exit(1);
 }
 
+function photoKeyOf(value) {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof value.nostrPubkey === 'string' &&
+    value.nostrPubkey !== ''
+  ) {
+    return value.nostrPubkey.replace(/[\r\n]+/gu, ' ');
+  }
+  return '-';
+}
+
+async function cmdPhotos(argv) {
+  const args = parseArgs(argv);
+  if (args.positional.length !== 1) {
+    failUsage();
+  }
+  const where = endpoint(args.base, args.key);
+  let text;
+  try {
+    text = readFileSync(args.positional[0], 'utf8');
+  } catch {
+    process.stderr.write('could not read the photos file\n');
+    process.exit(1);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    process.stderr.write('photos file is not JSON\n');
+    process.exit(1);
+  }
+  if (!Array.isArray(parsed)) {
+    process.stderr.write('photos file must be a JSON array\n');
+    process.exit(1);
+  }
+  const privateKey = loadPrivateKey(where.key);
+  let failed = false;
+  for (const element of parsed) {
+    const key = photoKeyOf(element);
+    if (typeof element !== 'object' || element === null || Array.isArray(element)) {
+      process.stdout.write(`fail ${key} 0 invalid upload\n`);
+      failed = true;
+      continue;
+    }
+    const body = Buffer.from(JSON.stringify(element), 'utf8');
+    let response;
+    try {
+      response = await signedFetch('PUT', where, PHOTOS_PATH, body, privateKey);
+    } catch {
+      process.stdout.write(`fail ${key} 0 request failed\n`);
+      failed = true;
+      continue;
+    }
+    if (!response.ok) {
+      const message = await apiError(response, where.accessToken);
+      process.stdout.write(`fail ${key} ${String(response.status)} ${message}\n`);
+      failed = true;
+      continue;
+    }
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      result = null;
+    }
+    if (
+      typeof result !== 'object' ||
+      result === null ||
+      !Array.isArray(result.photos) ||
+      !Array.isArray(result.skipped)
+    ) {
+      process.stdout.write(`fail ${key} ${String(response.status)} unexpected response\n`);
+      failed = true;
+      continue;
+    }
+    process.stdout.write(
+      `ok ${key} ${String(result.photos.length)} stored ${String(result.skipped.length)} skipped\n`,
+    );
+  }
+  if (failed) {
+    process.exit(1);
+  }
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (command === 'keygen') {
@@ -379,6 +494,10 @@ async function main() {
   }
   if (command === 'delete') {
     await cmdDelete(rest);
+    return;
+  }
+  if (command === 'photos') {
+    await cmdPhotos(rest);
     return;
   }
   failUsage();
