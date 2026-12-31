@@ -21,7 +21,18 @@ if (filename !== ':memory:') {
 const store = new SqliteMapPlaceStore(filename);
 store.refreshActivity(Date.now());
 setInterval(() => {
-  store.refreshActivity(Date.now());
+  // A failed refresh, such as a database still locked after the busy timeout, must not end
+  // the process: the next tick tries again.
+  try {
+    store.refreshActivity(Date.now());
+  } catch (error) {
+    process.stderr.write(
+      `${JSON.stringify({
+        event: 'activity_refresh_failed',
+        error: error instanceof Error ? error.message : String(error),
+      })}\n`,
+    );
+  }
 }, 1000);
 const parsedPort = Number(process.env['PORT'] ?? '3000');
 const port = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 3000;

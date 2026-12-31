@@ -910,6 +910,81 @@ test('Function: adminRequestLogLine — the process writes one JSON line per /ad
   }
 });
 
+test('Function: SqliteMapPlaceStore — the process waits for a locked database and survives a failed activity refresh', async ({
+  request,
+}) => {
+  test.setTimeout(60_000);
+  const port = '3102';
+  const origin = `http://127.0.0.1:${port}`;
+  const dir = mkdtempSync(join(tmpdir(), 'sqlite-lock-'));
+  const file = join(dir, 'map.sqlite');
+  const child = spawn('bun', ['src/index.ts'], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      PORT: port,
+      PLACE_DB: file,
+      OCP_PUBLIC_BASE_URL: 'https://api.e2e.test',
+      OCP_ADMIN_PUBLIC_KEYS: '',
+      OCP_ADMIN_HOST: '',
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let errors = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    errors += chunk;
+  });
+  const health = async (): Promise<number> => {
+    try {
+      return (await request.get(`${origin}/healthz`)).status();
+    } catch {
+      return 0;
+    }
+  };
+  let lock: ReturnType<typeof spawn> | undefined;
+  try {
+    await expect.poll(health).toBe(200);
+    // The lock outlasts the five seconds the connection waits, so one refresh fails.
+    lock = spawn('bun', ['e2e/sqlite-lock.ts', file, '8000'], {
+      cwd: REPO_ROOT,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    let lockOutput = '';
+    let lockedAt = 0;
+    lock.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      lockOutput += chunk;
+      if (lockedAt === 0 && lockOutput.includes('locked')) {
+        lockedAt = Date.now();
+      }
+    });
+    const released = new Promise<number | null>((resolve) => {
+      lock?.on('exit', (code) => {
+        resolve(code);
+      });
+    });
+    await expect.poll(() => lockedAt, { timeout: 10_000 }).toBeGreaterThan(0);
+    await expect
+      .poll(() => errors, { timeout: 20_000 })
+      .toContain('"event":"activity_refresh_failed"');
+    const failedAfterMs = Date.now() - lockedAt;
+    const firstLine = JSON.parse(errors.split('\n')[0] ?? '') as { event: string; error: string };
+    expect(firstLine.event).toBe('activity_refresh_failed');
+    expect(firstLine.error).toContain('locked');
+    expect(failedAfterMs).toBeGreaterThanOrEqual(4000);
+    expect(await released).toBe(0);
+    await expect.poll(health, { timeout: 20_000 }).toBe(200);
+    expect(child.exitCode).toBeNull();
+    const seen = errors;
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    expect(errors).toBe(seen);
+    expect(child.exitCode).toBeNull();
+  } finally {
+    lock?.kill();
+    child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('Function: adminRoutes — a body above 64 KiB with Content-Length is 413', async ({
   request,
 }) => {

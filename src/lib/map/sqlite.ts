@@ -334,6 +334,8 @@ export class SqliteMapPlaceStore implements MapPlaceStore {
   constructor(filename: string) {
     this.#db = new Database(filename);
     this.#db.exec('PRAGMA foreign_keys = ON');
+    // Another connection, such as a backup, can hold a lock: wait for it instead of failing at once.
+    this.#db.exec('PRAGMA busy_timeout = 5000');
     const statements = MAP_PLACE_SCHEMA_SQL.split(';')
       .map((part) => part.trim())
       .filter((part) => part !== '');
