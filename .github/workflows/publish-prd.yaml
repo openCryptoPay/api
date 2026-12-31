@@ -55,5 +55,7 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/openCryptoPay/api
+          # A cached layer would keep the Alpine packages of an older build.
+          no-cache-filters: runtime
           cache-from: type=gha
           cache-to: type=gha,mode=max

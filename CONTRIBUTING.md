@@ -21,7 +21,7 @@ English, concise, and about what changed.
 
 ## Checks
 
-Before a change is ready, run the same commands CI runs. Bun is pinned to `1.3.14` in CI.
+Before a change is ready, run the same commands CI runs. Bun is pinned to `1.5.0` in CI, and the `Dockerfile` pins the same version by digest. Change both together.
 
 - `bun run typecheck`
 - `bun run lint` (ESLint and Prettier)

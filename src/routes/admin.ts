@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import type { AdminPublicKey } from '@/lib/admin/keys';
+import { adminRequestLogLine } from '@/lib/admin/request-log';
 import { verifyAdminRequest, type AdminReplayCache } from '@/lib/admin/signature';
 import type { FetchLike } from '@/lib/map/btcmap';
 import { PLACE_ACTIVITIES as PLACE_ACTIVITY_VALUES } from '@/lib/map/filter-catalog';
@@ -33,6 +34,8 @@ export type AdminRouteDeps = {
 type AdminEnv = {
   Variables: {
     rawBody: Uint8Array;
+    /** Set once the admin signature is accepted. */
+    accepted?: true;
   };
 };
 
@@ -244,6 +247,8 @@ function adminReplaceBody(
  * Without `id`, PUT and DELETE keep the origin and external id paths with the source rules.
  * PUT `/places/photos` replaces every photo of one shop with the body and rules of
  * `PUT /map/places/photos`, signed instead of the ingest bearer.
+ * Every request, also an unconfigured, refused, or failing one, writes one `adminRequestLogLine`
+ * to stdout.
  *
  * @param deps - Store, BTC Map environment, allowed keys, configured host, the public base URL
  * of photo URLs, and an optional clock.
@@ -255,6 +260,28 @@ export function adminRoutes(deps: AdminRouteDeps): Hono<AdminEnv> {
   const host = deps.host.trim();
   const configured = deps.keys.length > 0 && host !== '';
   const app = new Hono<AdminEnv>();
+
+  // First, so that every answer below is logged. Hono turns a thrown Error into the answer that
+  // `c.res` then holds; anything else that is thrown passes through here and ends as a 500.
+  app.use('*', async (c, next) => {
+    const log = (status: number): void => {
+      const line = adminRequestLogLine({
+        accepted: c.get('accepted') === true,
+        status,
+        method: c.req.method,
+        url: c.req.url,
+        connectingIp: c.req.header('CF-Connecting-IP'),
+      });
+      process.stdout.write(`${line}\n`);
+    };
+    try {
+      await next();
+    } catch (error) {
+      log(500);
+      throw error;
+    }
+    log(c.res.status);
+  });
 
   app.use('*', async (c, next) => {
     if (!configured) {
@@ -313,6 +340,7 @@ export function adminRoutes(deps: AdminRouteDeps): Hono<AdminEnv> {
     if (!accepted) {
       return c.json({ error: 'Unauthorized' }, 401);
     }
+    c.set('accepted', true);
     c.set('rawBody', rawBody);
     await next();
   });

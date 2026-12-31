@@ -45,6 +45,14 @@ The signed UTF-8 string has no trailing newline. The lines, joined by `\n`, are 
 
 The timestamp must be within 60 seconds of the server clock, and 60 seconds is still accepted. The replay key is the key name plus the nonce, not the signature. A nonce already accepted for that key is a replay and returns 401 `{ "error": "Unauthorized" }` until its timestamp ages out of the 60 second window. Two requests with identical content in the same second are fine as long as their nonces differ.
 
+Every request that reaches `/admin` writes one line of JSON to stdout, also when it is refused or fails:
+
+```
+{"event":"admin_request","outcome":"refused","status":401,"method":"GET","path":"/admin/places","clientIp":"203.0.113.7"}
+```
+
+`outcome` is `accepted` once the admin signature was accepted, whatever `status` the request then ends with, and `refused` otherwise. `path` is the percent-encoded URL path without the query string, cut to 256 characters; `method` is cut to 16. `clientIp` is the `CF-Connecting-IP` header when it is an IP address, otherwise null. No other header and no socket address replaces it, and a caller that reaches the process without passing Cloudflare can set it freely. The body, the signature, the key name, and every other header value are never logged. A path with an encoded line break, such as `/admin/a%0Ab`, does not reach `/admin`: the router answers it with its plain 404, no admin code runs, and no line is written.
+
 `scripts/ocp-admin.mjs` is the device CLI (Node 20 or newer, no packages). `keygen` writes the PKCS8 private key to `~/.ocp-admin/<name>.key` with mode `0600` and refuses to overwrite it. The directory is mode `0700`. Stdout is only the public config line. The private key is never printed.
 
 ```sh
@@ -57,6 +65,8 @@ node scripts/ocp-admin.mjs photos photos.json --base https://api.example.test --
 ```
 
 `--key` is the key name, not a path. A CLI key name must not start with `-`. The signed host is the hostname of `--base`, which must equal `OCP_ADMIN_HOST`. `list` signs `GET /admin/places`. `put` reads a JSON array and signs one `PUT /admin/places` per element. `delete` signs `DELETE /admin/places` with `origin` and `externalId`, plus `revision` when `--revision` is given. A place whose source writes with revisions (R8 in `docs/product/shop-identity.md`) can only be deleted with a revision higher than its stored one; without it the CLI prints `fail <externalId> 409 Stale revision`. `--revision` must be an integer from 1 to 9007199254740991 and is only accepted by `delete`. The CLI sends a fresh nonce with every request. `delete` prints `missing <externalId>` and exits with status 1 when no pin had that origin and external id. `photos` reads a JSON array of `PUT /map/places/photos` bodies and signs one `PUT /admin/places/photos` per element; it prints `ok <nostrPubkey> <n> stored <m> skipped` per shop, or `fail <nostrPubkey> <status> <error>` and exits with status 1.
+
+When `/admin` is behind Cloudflare Access, set `OCP_ACCESS_TOKEN` to an Access token for that application, for example `OCP_ACCESS_TOKEN="$(cloudflared access token --app=https://api.example.test/admin)"`. The CLI sends it as the `cf-access-token` header, only to the origin of `--base`: with a token it follows no redirect and reports the redirect as a failure. The token is read from the environment only, because arguments show in the process list. It is never printed; an answer that repeats it is printed with `[redacted]` in its place. A value that is not visible ASCII without spaces exits with status 1 before any request. An unset or blank variable sends no such header.
 
 ## Branches
 
