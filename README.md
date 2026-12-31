@@ -15,7 +15,7 @@ bun install
 bun run start
 ```
 
-The process listens on port `3000` unless `PORT` is set. The database file is `data/places.sqlite` unless `PLACE_DB` is set. When another connection holds a lock on that file, such as a backup, a statement waits up to five seconds for it; a refresh of the activity timer that still fails writes one line to stderr and the process keeps running.
+The process listens on port `3000` unless `PORT` is set. The database file is `data/places.sqlite` unless `PLACE_DB` is set. When another connection holds a lock on that file, such as a backup that reads it, a statement waits up to five seconds for it, except where SQLite sees that waiting could not end (a write inside a transaction that has already read, against another writer); a refresh of the activity timer that still fails writes one line to stderr and the process keeps running.
 
 `OCP_PUBLIC_BASE_URL` is required: the `https://` origin this API is reached at, without a trailing slash, for example `https://api.opencryptopay.io` in production and `https://dev-api.opencryptopay.io` on dev. Every shop photo URL in a JSON answer is built from it, never from the request's `Host` header. It is not a secret. The process refuses to start when it is missing or not such an origin.
 

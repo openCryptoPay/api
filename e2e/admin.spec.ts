@@ -963,11 +963,15 @@ test('Function: SqliteMapPlaceStore — the process waits for a locked database 
       });
     });
     await expect.poll(() => lockedAt, { timeout: 10_000 }).toBeGreaterThan(0);
-    await expect
-      .poll(() => errors, { timeout: 20_000 })
-      .toContain('"event":"activity_refresh_failed"');
+    // Only complete lines count: a chunk can end in the middle of one.
+    const failureLine = (): string =>
+      errors
+        .slice(0, errors.lastIndexOf('\n') + 1)
+        .split('\n')
+        .find((line) => line.includes('"event":"activity_refresh_failed"')) ?? '';
+    await expect.poll(failureLine, { timeout: 20_000 }).not.toBe('');
     const failedAfterMs = Date.now() - lockedAt;
-    const firstLine = JSON.parse(errors.split('\n')[0] ?? '') as { event: string; error: string };
+    const firstLine = JSON.parse(failureLine()) as { event: string; error: string };
     expect(firstLine.event).toBe('activity_refresh_failed');
     expect(firstLine.error).toContain('locked');
     expect(failedAfterMs).toBeGreaterThanOrEqual(4000);
